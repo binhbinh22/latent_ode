@@ -21,6 +21,8 @@ from person_activity import PersonActivity, variable_time_collate_fn_activity
 
 from sklearn import model_selection
 import random
+import pandas as pd
+import datetime
 
 #####################################################################################################
 def parse_datasets(args, device):
@@ -196,6 +198,57 @@ def parse_datasets(args, device):
 	time_steps_extrap =  distribution.sample(torch.Size([n_total_tp-1]))[:,0]
 	time_steps_extrap = torch.cat((torch.Tensor([0.0]), time_steps_extrap))
 	time_steps_extrap = torch.sort(time_steps_extrap)[0]
+
+	##################################################################
+	# GOOG dataset
+	if dataset_name == "goog":
+		# Load GOOG stock data
+		df = pd.read_csv("GOOG.csv")
+		# Convert dates to datetime and sort
+		df['Date'] = pd.to_datetime(df['Date'])
+		df = df.sort_values('Date').reset_index(drop=True)
+		
+		# Extract close prices and normalize
+		prices = df['Close'].values.astype(np.float32)
+		# Normalize prices to [0, 1] range for better training
+		prices_min, prices_max = prices.min(), prices.max()
+		prices_normalized = (prices - prices_min) / (prices_max - prices_min)
+		
+		# Create time sequence windows
+		window_size = 40  # 20 for history + 20 for prediction
+		sequences = []
+		
+		# Create overlapping windows for data augmentation
+		for i in range(len(prices_normalized) - window_size + 1):
+			seq = prices_normalized[i:i + window_size].reshape(-1, 1)  # reshape to (time_steps, features)
+			sequences.append(torch.tensor(seq, dtype=torch.float32))
+		
+		dataset = torch.stack(sequences).to(device)  # Shape: (n_sequences, time_steps, features)
+		
+		# Create time steps (normalized to [0, 1])
+		time_steps = torch.linspace(0, 1, window_size).to(device)
+		
+		# Split train/test with 70%/30%
+		train_y, test_y = utils.split_train_test(dataset, train_fraq = 0.7)
+		
+		n_samples = len(dataset)
+		input_dim = dataset.size(-1)  # Should be 1 for stock price
+		
+		batch_size = min(args.batch_size, len(train_y))
+		train_dataloader = DataLoader(train_y, batch_size = batch_size, shuffle=True,
+			collate_fn= lambda batch: basic_collate_fn(batch, time_steps, data_type = "train"))
+		test_dataloader = DataLoader(test_y, batch_size = len(test_y), shuffle=False,
+			collate_fn= lambda batch: basic_collate_fn(batch, time_steps, data_type = "test"))
+		
+		data_objects = {
+					"train_dataloader": utils.inf_generator(train_dataloader), 
+					"test_dataloader": utils.inf_generator(test_dataloader),
+					"input_dim": input_dim,
+					"n_train_batches": len(train_dataloader),
+					"n_test_batches": len(test_dataloader),
+					"prices_min": prices_min,
+					"prices_max": prices_max}
+		return data_objects
 
 	dataset_obj = None
 	##################################################################

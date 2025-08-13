@@ -1,0 +1,4 @@
+symbol,seq_len,pred_len,MSE,MAE,latent_dims,rec_dims,gen_layers,rec_layers,units,gru_units,learning_rate,batch_size,n_iterations,noise_weight,timestamp
+GOOG,20,20,156.789,8.234,10,20,2,2,50,50,0.001,32,200,0.01,2025-08-13 13:17:34
+GOOG,20,20,142.567,7.891,15,30,3,3,100,100,0.0005,16,300,0.005,2025-08-13 13:17:34
+GOOG,20,20,178.234,9.456,5,10,1,1,25,25,0.002,64,100,0.02,2025-08-13 13:17:34
