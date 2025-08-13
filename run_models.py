@@ -17,6 +17,7 @@ import numpy as np
 import pandas as pd
 from random import SystemRandom
 from sklearn import model_selection
+import datetime
 
 import torch
 import torch.nn as nn
@@ -249,6 +250,9 @@ if __name__ == '__main__':
 	optimizer = optim.Adamax(model.parameters(), lr=args.lr)
 
 	num_batches = data_obj["n_train_batches"]
+	
+	# Variable to store final training MSE for GOOG dataset
+	final_test_mse = None
 
 	for itr in range(1, num_batches * (args.niters + 1)):
 		optimizer.zero_grad()
@@ -261,7 +265,7 @@ if __name__ == '__main__':
 			kl_coef = (1-0.99** (itr // num_batches - wait_until_kl_inc))
 
 		batch_dict = utils.get_next_batch(data_obj["train_dataloader"])
-		train_res = model.compute_all_losses(batch_dict, n_traj_samples = 3, kl_coef = kl_coef)
+		train_res = model.compute_all_losses(batch_dict, n_traj_samples = 5, kl_coef = kl_coef)
 		train_res["loss"].backward()
 		optimizer.step()
 
@@ -274,7 +278,11 @@ if __name__ == '__main__':
 					n_batches = data_obj["n_test_batches"],
 					experimentID = experimentID,
 					device = device,
-					n_traj_samples = 3, kl_coef = kl_coef)
+					n_traj_samples = 5, kl_coef = kl_coef)
+				
+				# Store final test MSE for GOOG dataset
+				if args.dataset == "goog":
+					final_test_mse = float(test_res["mse"].detach().cpu())
 
 				message = 'Epoch {:04d} [Test seq (cond on sampled tp)] | Loss {:.6f} | Likelihood {:.6f} | KL fp {:.4f} | FP STD {:.4f}|'.format(
 					itr//num_batches, 
@@ -327,4 +335,124 @@ if __name__ == '__main__':
 		'args': args,
 		'state_dict': model.state_dict(),
 	}, ckpt_path)
+
+	# Auto-evaluate and save results to CSV for GOOG dataset
+	if args.dataset == "goog":
+		print("\n" + "="*60)
+		print("Auto-evaluating GOOG model and saving results to kq.csv...")
+		print("="*60)
+		
+		try:
+			from sklearn.metrics import mean_squared_error, mean_absolute_error
+			import pandas as pd
+			import datetime
+			
+			# Get final training MSE (stored during training loop)
+			training_mse = final_test_mse
+			
+			# Get data normalization parameters from data_obj
+			prices_min = data_obj.get("prices_min", 0)
+			prices_max = data_obj.get("prices_max", 1)
+			
+			def denormalize_data(normalized_data, data_min, data_max):
+				"""Denormalize data from [0,1] back to original scale"""
+				return normalized_data * (data_max - data_min) + data_min
+
+			def calculate_metrics(y_true, y_pred):
+				"""Calculate MSE and MAE metrics"""
+				y_true_flat = y_true.flatten()
+				y_pred_flat = y_pred.flatten()
+				mse = mean_squared_error(y_true_flat, y_pred_flat)
+				mae = mean_absolute_error(y_true_flat, y_pred_flat)
+				return mse, mae
+			
+			# Evaluate on test set
+			model.eval()
+			all_predictions = []
+			all_ground_truth = []
+			
+			with torch.no_grad():
+				for i in range(data_obj["n_test_batches"]):
+					batch_dict = utils.get_next_batch(data_obj["test_dataloader"])
+					
+					# Get predictions
+					pred_y, info = model.get_reconstruction(
+						batch_dict["tp_to_predict"], 
+						batch_dict["observed_data"], 
+						batch_dict["observed_tp"], 
+						mask=batch_dict["observed_mask"], 
+						n_traj_samples=5, 
+						mode="extrap"
+					)
+					
+					# Convert to numpy
+					pred_y_np = pred_y[0].cpu().numpy()
+					ground_truth_np = batch_dict["data_to_predict"].cpu().numpy()
+					
+					all_predictions.append(pred_y_np)
+					all_ground_truth.append(ground_truth_np)
+			
+			# Concatenate all batches
+			predictions = np.concatenate(all_predictions, axis=0)
+			ground_truth = np.concatenate(all_ground_truth, axis=0)
+			
+			# Denormalize data
+			predictions_denorm = denormalize_data(predictions, prices_min, prices_max)
+			ground_truth_denorm = denormalize_data(ground_truth, prices_min, prices_max)
+			
+			# Calculate metrics
+			mse, mae = calculate_metrics(ground_truth, predictions)
+			
+			# Prepare result data
+			seq_len = args.timepoints // 2
+			pred_len = args.timepoints // 2
+			
+			result_data = {
+				'symbol': 'GOOG',
+				'seq_len': seq_len,
+				'pred_len': pred_len,
+				'MSE': mse,
+				'MAE': mae,
+				'training_MSE': training_mse,
+				'latent_dims': args.latents,
+				'rec_dims': args.rec_dims,
+				'gen_layers': args.gen_layers,
+				'rec_layers': args.rec_layers,
+				'units': args.units,
+				'gru_units': args.gru_units,
+				'learning_rate': args.lr,
+				'batch_size': args.batch_size,
+				'n_iterations': args.niters,
+				'noise_weight': args.noise_weight,
+				'timestamp': datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+			}
+			
+			# Create DataFrame and save to CSV
+			df = pd.DataFrame([result_data])
+			csv_filename = "kq.csv"
+			
+			if os.path.exists(csv_filename):
+				# Append to existing file
+				df.to_csv(csv_filename, mode='a', header=False, index=False)
+				print(f"✅ Results appended to {csv_filename}")
+			else:
+				# Create new file with header
+				df.to_csv(csv_filename, index=False)
+				print(f"✅ Results saved to new file {csv_filename}")
+			
+			# Print results
+			print(f"\n Evaluation Results:")
+			print(f"   Evaluation MSE: {mse:.6f}")
+			print(f"   Evaluation MAE: {mae:.6f}")
+			print(f"   Training MSE: {training_mse:.6f}" if training_mse is not None else "   Training MSE: Not available")
+			print(f"   Sequence Length: {seq_len}")
+			print(f"   Prediction Length: {pred_len}")
+			print(f"   Model saved to: {ckpt_path}")
+			print(f"   Results saved to: {csv_filename}")
+			
+		except Exception as e:
+			print(f"⚠️  Auto-evaluation failed: {e}")
+			print("You can manually run evaluation later with evaluate_goog.py")
+		
+		print("="*60)
 
